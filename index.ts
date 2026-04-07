@@ -74,14 +74,20 @@
 import { execSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext, ImageContent } from "@mariozechner/pi-coding-agent";
 import {
+	Container,
 	Image,
 	Key,
+	Spacer,
+	Text,
 	deleteKittyImage,
 	getCapabilities,
+	getCellDimensions,
 	getImageDimensions as getTerminalImageDimensions,
 	matchesKey,
 	visibleWidth,
@@ -103,6 +109,11 @@ interface SourceTab {
 
 interface Config {
 	sources?: string[];
+}
+
+interface PiImageSettings {
+	showImages: boolean;
+	autoResizeImages: boolean;
 }
 
 const SCREENSHOT_PATTERNS = [
@@ -202,19 +213,38 @@ function openFile(path: string): void {
 /**
  * Load extension config from settings.json.
  */
-function loadConfig(): Config {
+function readSettings(): Record<string, unknown> {
 	const settingsPath = join(homedir(), ".pi", "agent", "settings.json");
-	if (existsSync(settingsPath)) {
-		try {
-			const settings = JSON.parse(readFileSync(settingsPath, "utf-8"));
-			if (settings["pi-screenshots"]) {
-				return settings["pi-screenshots"];
-			}
-		} catch {
-			// Ignore parse errors
-		}
+	if (!existsSync(settingsPath)) {
+		return {};
 	}
-	return {};
+
+	try {
+		return JSON.parse(readFileSync(settingsPath, "utf-8"));
+	} catch {
+		return {};
+	}
+}
+
+function loadConfig(): Config {
+	const settings = readSettings();
+	const screenshotsConfig = settings["pi-screenshots"];
+	return screenshotsConfig && typeof screenshotsConfig === "object" ? (screenshotsConfig as Config) : {};
+}
+
+function loadPiImageSettings(): PiImageSettings {
+	const settings = readSettings();
+	const terminal = settings.terminal;
+	const images = settings.images;
+
+	return {
+		showImages: terminal && typeof terminal === "object" && "showImages" in terminal
+			? (terminal.showImages as boolean)
+			: true,
+		autoResizeImages: images && typeof images === "object" && "autoResize" in images
+			? (images.autoResize as boolean)
+			: true,
+	};
 }
 
 /**
@@ -378,6 +408,97 @@ async function loadImageBase64Async(path: string): Promise<{ data: string; mimeT
 	};
 }
 
+interface SentScreenshotPreviewDetails {
+	paths?: string[];
+	totalCount?: number;
+}
+
+const SENT_PREVIEW_CUSTOM_TYPE = "screenshots-sent";
+const SENT_PREVIEW_CACHE_LIMIT = 12;
+const SENT_PREVIEW_MAX_VISIBLE_COLLAPSED = 2;
+const SENT_PREVIEW_MAX_VISIBLE_EXPANDED = 6;
+const SENT_PREVIEW_WIDTH_COLLAPSED = 60;
+const SENT_PREVIEW_WIDTH_EXPANDED = 60;
+const sentPreviewImageCache = new Map<string, { data: string; mimeType: string } | null>();
+const require = createRequire(import.meta.url);
+let nativeResizeImagePromise: Promise<
+	| ((img: ImageContent) => Promise<{ data: string; mimeType: string } | null>)
+	| null
+> | null = null;
+
+function getCachedSentPreviewImage(path: string): { data: string; mimeType: string } | null {
+	if (!sentPreviewImageCache.has(path)) {
+		return null;
+	}
+
+	const cached = sentPreviewImageCache.get(path) || null;
+	sentPreviewImageCache.delete(path);
+	sentPreviewImageCache.set(path, cached);
+	return cached;
+}
+
+function setCachedSentPreviewImage(path: string, image: { data: string; mimeType: string } | null): void {
+	sentPreviewImageCache.set(path, image);
+	while (sentPreviewImageCache.size > SENT_PREVIEW_CACHE_LIMIT) {
+		const oldestKey = sentPreviewImageCache.keys().next().value;
+		if (!oldestKey) break;
+		sentPreviewImageCache.delete(oldestKey);
+	}
+}
+
+async function getNativeResizeImage(): Promise<
+	| ((img: ImageContent) => Promise<{ data: string; mimeType: string } | null>)
+	| null
+> {
+	if (!nativeResizeImagePromise) {
+		nativeResizeImagePromise = (async () => {
+			try {
+				const packageEntry = require.resolve("@mariozechner/pi-coding-agent");
+				const resizeModuleUrl = pathToFileURL(join(dirname(packageEntry), "utils", "image-resize.js")).href;
+				const resizeModule = await import(resizeModuleUrl);
+				if (typeof resizeModule.resizeImage !== "function") {
+					return null;
+				}
+				return async (img: ImageContent) => {
+					const resized = await resizeModule.resizeImage(img);
+					if (!resized) {
+						return null;
+					}
+					return { data: resized.data, mimeType: resized.mimeType };
+				};
+			} catch {
+				return null;
+			}
+		})();
+	}
+
+	return nativeResizeImagePromise;
+}
+
+async function prepareSentPreviewImage(path: string): Promise<{ data: string; mimeType: string } | null> {
+	const cached = getCachedSentPreviewImage(path);
+	if (cached || sentPreviewImageCache.has(path)) {
+		return cached;
+	}
+
+	try {
+		const image = loadImageBase64(path);
+		const { autoResizeImages } = loadPiImageSettings();
+		if (!autoResizeImages) {
+			setCachedSentPreviewImage(path, image);
+			return image;
+		}
+
+		const resizeImage = await getNativeResizeImage();
+		const prepared = resizeImage ? await resizeImage({ type: "image", data: image.data, mimeType: image.mimeType }) : image;
+		setCachedSentPreviewImage(path, prepared);
+		return prepared;
+	} catch {
+		setCachedSentPreviewImage(path, null);
+		return null;
+	}
+}
+
 export default function screenshotsExtension(pi: ExtensionAPI) {
 	const config = loadConfig();
 
@@ -385,6 +506,107 @@ export default function screenshotsExtension(pi: ExtensionAPI) {
 	let stagedImages: ImageContent[] = [];
 	// Track staged paths at module level so picker can show ✓ on reopening
 	let stagedPaths = new Set<string>();
+	// Track the paths that were just sent so we can show a display-only preview in chat
+	let pendingSentPreviewPaths: string[] = [];
+
+	pi.on("session_start", async (_event, ctx) => {
+		const previewPaths = new Set<string>();
+		for (const entry of ctx.sessionManager.getBranch()) {
+			if (entry.type !== "custom_message") continue;
+			if (entry.customType !== SENT_PREVIEW_CUSTOM_TYPE) continue;
+			const details = entry.details as SentScreenshotPreviewDetails | undefined;
+			for (const path of details?.paths || []) {
+				if (typeof path === "string") {
+					previewPaths.add(path);
+				}
+			}
+		}
+
+		await Promise.all(Array.from(previewPaths, (path) => prepareSentPreviewImage(path)));
+	});
+
+	pi.registerMessageRenderer<SentScreenshotPreviewDetails>(SENT_PREVIEW_CUSTOM_TYPE, (message, options, theme) => {
+		const details = message.details || {};
+		const allPaths = (details.paths || []).filter((path): path is string => typeof path === "string");
+		const totalCount = details.totalCount ?? allPaths.length;
+		const visibleLimit = options.expanded ? SENT_PREVIEW_MAX_VISIBLE_EXPANDED : SENT_PREVIEW_MAX_VISIBLE_COLLAPSED;
+		const visiblePaths = allPaths.slice(0, visibleLimit);
+		const hiddenCount = Math.max(0, totalCount - visiblePaths.length);
+		const { showImages } = loadPiImageSettings();
+		const container = new Container();
+
+		if (visiblePaths.length === 0) {
+			container.addChild(new Text(theme.fg("dim", "No screenshot previews available"), 0, 0));
+			return container;
+		}
+
+		for (let index = 0; index < visiblePaths.length; index++) {
+			const path = visiblePaths[index]!;
+			if (index > 0) {
+				container.addChild(new Spacer(1));
+			}
+			const image = getCachedSentPreviewImage(path);
+			if (showImages && image) {
+				const dimensions = getTerminalImageDimensions(image.data, image.mimeType);
+				const cellDimensions = getCellDimensions();
+				const naturalWidthCells = dimensions
+					? Math.max(1, Math.ceil(dimensions.widthPx / Math.max(1, cellDimensions.widthPx)))
+					: SENT_PREVIEW_WIDTH_COLLAPSED;
+				const maxWidthCells = Math.min(
+					options.expanded ? SENT_PREVIEW_WIDTH_EXPANDED : SENT_PREVIEW_WIDTH_COLLAPSED,
+					naturalWidthCells,
+				);
+				container.addChild(
+					new Image(
+						image.data,
+						image.mimeType,
+						{ fallbackColor: (text: string) => theme.fg("customMessageText", text) },
+						{ maxWidthCells },
+					),
+				);
+			} else {
+				container.addChild(new Text(theme.fg("dim", basename(path)), 0, 0));
+			}
+		}
+
+		if (hiddenCount > 0) {
+			container.addChild(new Spacer(1));
+			container.addChild(
+				new Text(theme.fg("dim", `+${hiddenCount} more screenshot${hiddenCount === 1 ? "" : "s"}`), 0, 0),
+			);
+		}
+
+		return container;
+	});
+
+	pi.on("context", (event) => {
+		return {
+			messages: event.messages.filter(
+				(message) => !(message.role === "custom" && message.customType === SENT_PREVIEW_CUSTOM_TYPE),
+			),
+		};
+	});
+
+	pi.on("before_agent_start", async () => {
+		if (pendingSentPreviewPaths.length === 0) {
+			return undefined;
+		}
+
+		const sentPaths = [...pendingSentPreviewPaths];
+		pendingSentPreviewPaths = [];
+		await Promise.all(sentPaths.map((path) => prepareSentPreviewImage(path)));
+		return {
+			message: {
+				customType: SENT_PREVIEW_CUSTOM_TYPE,
+				content: `Sent ${sentPaths.length} screenshot${sentPaths.length === 1 ? "" : "s"}`,
+				display: true,
+				details: {
+					paths: sentPaths,
+					totalCount: sentPaths.length,
+				},
+			},
+		};
+	});
 
 	/**
 	 * Get source tabs based on configuration.
@@ -415,6 +637,7 @@ export default function screenshotsExtension(pi: ExtensionAPI) {
 
 		// Attach staged images to the user's message
 		const imagesToAttach = [...stagedImages];
+		pendingSentPreviewPaths = [...stagedPaths];
 		stagedImages = []; // Clear staged images
 		stagedPaths.clear(); // Clear staged paths so picker doesn't show old ✓ state
 

@@ -33,7 +33,7 @@ pi install npm:pi-screenshots-picker
 2. Navigate with `↑↓`, press `s` or `space` to stage screenshots (✓ appears)
 3. Press `Enter` to close the picker
 4. Type your message in the prompt
-5. Press `Enter` to send - staged images attach automatically
+5. Press `Enter` to send - staged images attach automatically and appear as inline previews in chat
 
 ## Commands
 
@@ -79,6 +79,8 @@ Keyboard shortcut to clear all staged screenshots (same as `/ss-clear`).
 - **File sizes** - Know what you're attaching
 - **Delete screenshots** - Press `d` to remove unwanted screenshots from disk
 - **Staged indicator** - Widget shows `📷 N screenshots staged` below the editor
+- **Sent previews in chat** - After sending, screenshots show up as inline previews in the TUI
+- **Matches Pi image settings** - Sent previews respect Pi's image display toggle and auto-resize behavior
 - **Auto-detection** - Finds your screenshot folder automatically when no config
 
 ## Configuration
